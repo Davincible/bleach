@@ -150,7 +150,7 @@ struct MenuBarPanel: View {
                             .buttonStyle(.link).font(.caption)
                     }
                     if model.isBusy {
-                        HStack { ProgressView().controlSize(.small); Text(model.work.label).font(.caption); if model.work.cancellable { Button("Cancel") { model.cancel() } } }
+                        HStack { ProgressView().controlSize(.small); Text(model.workLabel).font(.caption); if model.canCancelWork { Button("Cancel") { model.cancel() } } }
                     } else if let message = model.statusMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                     Divider()
                     HStack {

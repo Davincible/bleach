@@ -71,12 +71,33 @@ struct RecoveryStore {
     }
 
     func save(_ batch: RecoveryBatch) throws {
-        try Files.atomicWrite(try JSONCoding.encoder().encode(batch), directory: directory(batch.id), name: "batch.json")
+        let encoder = JSONCoding.encoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        try Files.atomicWrite(try encoder.encode(batch), directory: directory(batch.id), name: "batch.json")
+    }
+
+    private struct MoveOutcome: Codable {
+        let state: RecoveryState
+        let message: String?
+    }
+
+    private func outcomeName(_ item: RecoveryItem) -> String { "move-\(item.slot).json" }
+
+    func saveMoveOutcome(_ item: RecoveryItem, batch: UUID) throws {
+        let data = try JSONCoding.encoder().encode(MoveOutcome(state: item.state, message: item.message))
+        try Files.atomicWrite(data, directory: directory(batch), name: outcomeName(item))
+    }
+
+    func finishMoves(_ batch: RecoveryBatch) throws {
+        try save(batch)
+        for item in batch.items {
+            _ = unlink(directory(batch.id).appendingPathComponent(outcomeName(item)).path)
+        }
     }
 
     func load(_ id: UUID) throws -> RecoveryBatch {
         let url = directory(id).appendingPathComponent("batch.json")
-        let batch = try JSONCoding.decoder().decode(RecoveryBatch.self, from: Files.readPrivateFile(url))
+        var batch = try JSONCoding.decoder().decode(RecoveryBatch.self, from: Files.readPrivateFile(url))
         let slots = batch.items.flatMap { [$0.slot] + ($0.stagedClone.map { [$0.slot] } ?? []) }
         guard batch.id == id, batch.schemaVersion == 1, batch.home == context.home.path,
               batch.items.count <= 100_000,
@@ -84,6 +105,16 @@ struct RecoveryStore {
               Set(slots).count == slots.count, slots.allSatisfy({ UUID(uuidString: $0) != nil && !$0.contains("/") }),
               batch.items.allSatisfy({ UUID(uuidString: $0.slot) != nil && !$0.slot.contains("/") && $0.candidate.snapshot.root.inode > 0 && $0.candidate.allocatedBytes >= 0 }) else {
             throw BleachError("Invalid recovery manifest; no files were changed: \(url.path)")
+        }
+        for index in batch.items.indices where batch.items[index].state == .prepared {
+            let outcomeURL = directory(id).appendingPathComponent(outcomeName(batch.items[index]))
+            guard try Files.optionalStamp(outcomeURL.path) != nil else { continue }
+            let outcome = try JSONCoding.decoder().decode(MoveOutcome.self, from: Files.readPrivateFile(outcomeURL))
+            guard [.moved, .conflict, .restored, .failed].contains(outcome.state) else {
+                throw BleachError("Invalid move outcome; no files were changed: \(outcomeURL.path)")
+            }
+            batch.items[index].state = outcome.state
+            batch.items[index].message = outcome.message
         }
         return try reconcile(batch)
     }
@@ -139,7 +170,8 @@ extension BleachEngine {
 
     public func history(context: ScanContext) throws -> [RecoveryBatch] { try RecoveryStore(context: context).history() }
 
-    public func apply(_ plan: CleanupPlan, context: ScanContext, skippingUnavailable: Bool = false) async throws -> RecoveryBatch {
+    public func apply(_ plan: CleanupPlan, context: ScanContext, skippingUnavailable: Bool = false,
+                      progress: (@MainActor @Sendable (CleanupProgress) -> Void)? = nil) async throws -> RecoveryBatch {
         guard geteuid() != 0 else { throw BleachError("Run Bleach as your normal user, without sudo.") }
         guard plan.schemaVersion == BleachVersion.planSchema, plan.home == context.home.path,
               ["scan", "duplicates", "uninstall", "discover", "inactive"].contains(plan.origin), !plan.candidates.isEmpty, plan.candidates.count <= 10_000 else {
@@ -166,10 +198,12 @@ extension BleachEngine {
         }
         let selectedPaths = Set(plan.candidates.map(\.path))
         for index in items.indices {
+            if index.isMultiple(of: 10), let progress { await progress(.checking(index, items.count)) }
             try Task.checkCancellation()
             let candidate = items[index].candidate
             do {
-                try policy.validate(candidate)
+                // Native cleanup rechecks live process references immediately before moving each item.
+                try policy.validate(candidate, checkRunningProcesses: !canSkip)
                 let current = try FileWalker.completeSnapshot(candidate.path)
                 guard current.matchesFileState(candidate.snapshot) else { throw BleachError("Changed since preview; scan again: \(candidate.path)") }
                 guard current.root.device == vaultDevice else { throw BleachError("Recovery must be on the same volume: \(candidate.path)") }
@@ -187,17 +221,20 @@ extension BleachEngine {
                 items[index].message = error.localizedDescription
             }
         }
+        try Task.checkCancellation()
         try validateUninstallSelection(plan, context: context)
         let available = SystemReader.disk(at: context.home).available
         var batch = RecoveryBatch(id: UUID(), planID: plan.id, createdAt: context.now, home: context.home.path,
             items: items, finished: false, availableBefore: available, availableAfter: available)
         try store.create(batch)
-        for index in batch.items.indices where batch.items[index].state == .prepared {
+        let ready = items.indices.filter { items[$0].state == .prepared }
+        for (completed, index) in ready.enumerated() {
+            if completed.isMultiple(of: 10), let progress { await progress(.moving(completed, ready.count)) }
             if Task.isCancelled {
                 for pending in batch.items.indices where batch.items[pending].state == .prepared {
                     batch.items[pending].state = .failed; batch.items[pending].message = "Cancelled before this item moved."
                 }
-                try store.save(batch)
+                try store.finishMoves(batch)
                 return batch
             }
             let candidate = batch.items[index].candidate
@@ -229,9 +266,11 @@ extension BleachEngine {
                     }
                     try validateUninstallSelection(plan, context: currentContext)
                 }
+                try Task.checkCancellation()
                 let stamp = candidate.snapshot.root
                 try Files.require(bl_move_exclusive(candidate.path, destination.path, stamp.device, stamp.inode), candidate.path)
-                let moved = try FileWalker.completeSnapshot(destination.path)
+                // Verify the move before stopping, even if cancellation arrived during the rename.
+                let moved = try FileWalker.completeSnapshot(destination.path, checkingCancellation: false)
                 if moved.fingerprint != candidate.snapshot.fingerprint {
                     let restore = bl_move_exclusive(destination.path, candidate.path, stamp.device, stamp.inode)
                     batch.items[index].state = restore == 0 ? .restored : .conflict
@@ -242,12 +281,13 @@ extension BleachEngine {
                 batch.items[index].state = held?.identity == candidate.snapshot.root.identity ? .moved : held == nil ? .failed : .conflict
                 batch.items[index].message = error.localizedDescription
             }
-            // A durable outcome after each move, never just a final log line.
-            try store.save(batch)
+            // Keep each outcome durable without rewriting the full selection after every move.
+            try store.saveMoveOutcome(batch.items[index], batch: batch.id)
         }
+        if let progress { await progress(.moving(ready.count, ready.count)) }
         batch.finished = true
         batch.availableAfter = SystemReader.disk(at: context.home).available
-        try store.save(batch)
+        try store.finishMoves(batch)
         return batch
     }
 

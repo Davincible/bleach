@@ -38,7 +38,7 @@ enum Work: String {
         case .saving: "Saving…"
         }
     }
-    var cancellable: Bool { [.scanning, .discovering, .inactive, .measuringGrowth, .analyzing, .comparing, .loadingApps, .planningRemoval, .automatic].contains(self) }
+    var cancellable: Bool { [.moving, .scanning, .discovering, .inactive, .measuringGrowth, .analyzing, .comparing, .loadingApps, .planningRemoval, .automatic].contains(self) }
 }
 
 enum CandidateFilter: String, CaseIterable { case all = "All", suggested = "Suggested", review = "Review", inUse = "In use" }
@@ -52,6 +52,20 @@ enum ResourceMetric: String, CaseIterable { case memory = "Memory", cpu = "CPU",
     let fixtureMode: Bool
     var destination: Destination? = .clean
     var work = Work.idle
+    private var cleanupProgress: CleanupProgress?
+    private var stoppingCleanup = false
+
+    var workLabel: String {
+        if stoppingCleanup { return "Stopping cleanup…" }
+        switch cleanupProgress {
+        case let .checking(done, total): return "Checking selection (\(done) of \(total))…"
+        case let .moving(done, total) where done < total: return "Processing cleanup (\(done) of \(total))…"
+        case .moving where work == .moving: return "Finishing cleanup…"
+        default: return work.label
+        }
+    }
+
+    var canCancelWork: Bool { work.cancellable && !stoppingCleanup }
     var errorMessage: String?
     var plan: CleanupPlan?
     var discovery: DiscoveryReport?
@@ -183,11 +197,17 @@ enum ResourceMetric: String, CaseIterable { case memory = "Memory", cpu = "CPU",
             }
             guard let self, self.revision == current else { return }
             self.work = .idle; self.job = nil
+            self.cleanupProgress = nil; self.stoppingCleanup = false
         }
     }
 
     func cancel() {
-        guard work.cancellable else { return }
+        guard canCancelWork else { return }
+        if work == .moving {
+            stoppingCleanup = true
+            job?.cancel()
+            return
+        }
         if work == .automatic { autoStatus = "Stopped"; statusMessage = "Automatic cleanup stopped. Inspect Recovery for any retained files." }
         job?.cancel(); job = nil; revision += 1; work = .idle
     }
@@ -304,9 +324,10 @@ enum ResourceMetric: String, CaseIterable { case memory = "Memory", cpu = "CPU",
         review = nil
         perform(permanently ? .deleting : .moving) { [self] in
             let skippingUnavailable = ["scan", "discover", "inactive"].contains(preview.origin)
+            let report: @MainActor @Sendable (CleanupProgress) -> Void = { [weak self] in self?.cleanupProgress = $0 }
             let result = try await (permanently
-                ? engine.deletePermanently(preview, context: context, skippingUnavailable: skippingUnavailable)
-                : engine.apply(preview, context: context, skippingUnavailable: skippingUnavailable))
+                ? engine.deletePermanently(preview, context: context, skippingUnavailable: skippingUnavailable, progress: report)
+                : engine.apply(preview, context: context, skippingUnavailable: skippingUnavailable, progress: report))
             if skippingUnavailable {
                 skippedCleanupItems = result.finished ? result.items.filter { $0.state == .failed || $0.state == .restored } : []
                 if !skippedCleanupItems.isEmpty {

@@ -139,7 +139,7 @@ extension BleachEngine {
 
     public func history(context: ScanContext) throws -> [RecoveryBatch] { try RecoveryStore(context: context).history() }
 
-    public func apply(_ plan: CleanupPlan, context: ScanContext) async throws -> RecoveryBatch {
+    public func apply(_ plan: CleanupPlan, context: ScanContext, skippingUnavailable: Bool = false) async throws -> RecoveryBatch {
         guard geteuid() != 0 else { throw BleachError("Run Bleach as your normal user, without sudo.") }
         guard plan.schemaVersion == BleachVersion.planSchema, plan.home == context.home.path,
               ["scan", "duplicates", "uninstall", "discover", "inactive"].contains(plan.origin), !plan.candidates.isEmpty, plan.candidates.count <= 10_000 else {
@@ -160,30 +160,39 @@ extension BleachEngine {
         let preferences = try PreferencesStore(context: context).load()
         let policy = CleanupPolicy(context: context, preferences: preferences)
         let vaultDevice = try Files.stamp(store.recovery.path).device
-        // Validate the complete selection before moving its first item.
-        for candidate in plan.candidates {
+        let canSkip = skippingUnavailable && ["scan", "discover", "inactive"].contains(plan.origin)
+        var items = plan.candidates.map {
+            RecoveryItem(id: UUID(), candidate: $0, slot: UUID().uuidString.lowercased(), state: .prepared)
+        }
+        let selectedPaths = Set(plan.candidates.map(\.path))
+        for index in items.indices {
             try Task.checkCancellation()
-            try policy.validate(candidate)
-            let current = try FileWalker.completeSnapshot(candidate.path)
-            guard current.matchesFileState(candidate.snapshot) else { throw BleachError("Changed since preview; scan again: \(candidate.path)") }
-            guard current.root.device == vaultDevice else { throw BleachError("Recovery must be on the same volume: \(candidate.path)") }
-            if candidate.rule == .duplicate {
-                try validateDuplicate(candidate, selected: Set(plan.candidates.map(\.path)), policy: policy)
-            }
-            if candidate.rule == .expandedArchive {
-                try validateArchive(candidate, selected: plan.candidates, policy: policy)
-            }
-            if candidate.installerProof != nil {
-                try validateInstaller(candidate, selected: plan.candidates, policy: policy)
+            let candidate = items[index].candidate
+            do {
+                try policy.validate(candidate)
+                let current = try FileWalker.completeSnapshot(candidate.path)
+                guard current.matchesFileState(candidate.snapshot) else { throw BleachError("Changed since preview; scan again: \(candidate.path)") }
+                guard current.root.device == vaultDevice else { throw BleachError("Recovery must be on the same volume: \(candidate.path)") }
+                if candidate.rule == .duplicate {
+                    try validateDuplicate(candidate, selected: selectedPaths, policy: policy)
+                }
+                if candidate.rule == .expandedArchive {
+                    try validateArchive(candidate, selected: plan.candidates, policy: policy)
+                }
+                if candidate.installerProof != nil {
+                    try validateInstaller(candidate, selected: plan.candidates, policy: policy)
+                }
+            } catch where canSkip && !(error is CancellationError) {
+                items[index].state = .failed
+                items[index].message = error.localizedDescription
             }
         }
         try validateUninstallSelection(plan, context: context)
         let available = SystemReader.disk(at: context.home).available
         var batch = RecoveryBatch(id: UUID(), planID: plan.id, createdAt: context.now, home: context.home.path,
-            items: plan.candidates.map { RecoveryItem(id: UUID(), candidate: $0, slot: UUID().uuidString.lowercased(), state: .prepared) },
-            finished: false, availableBefore: available, availableAfter: available)
+            items: items, finished: false, availableBefore: available, availableAfter: available)
         try store.create(batch)
-        for index in batch.items.indices {
+        for index in batch.items.indices where batch.items[index].state == .prepared {
             if Task.isCancelled {
                 for pending in batch.items.indices where batch.items[pending].state == .prepared {
                     batch.items[pending].state = .failed; batch.items[pending].message = "Cancelled before this item moved."
@@ -206,7 +215,7 @@ extension BleachEngine {
                     throw BleachError("Changed since preview; retained in place.")
                 }
                 if candidate.rule == .duplicate {
-                    try validateDuplicate(candidate, selected: Set(plan.candidates.map(\.path)), policy: currentPolicy)
+                    try validateDuplicate(candidate, selected: selectedPaths, policy: currentPolicy)
                 }
                 if candidate.rule == .expandedArchive {
                     try validateArchive(candidate, selected: plan.candidates, policy: currentPolicy)

@@ -145,6 +145,10 @@ struct MenuBarPanel: View {
                     } else if model.lastBatch?.items.contains(where: { $0.state == .restored }) == true {
                         Text("Cleanup undone. Scan to refresh.").font(.caption).foregroundStyle(.secondary)
                     }
+                    if !model.skippedCleanupItems.isEmpty {
+                        Button("\(Display.items(model.skippedCleanupItems.count)) skipped and unchecked") { open(.clean) }
+                            .buttonStyle(.link).font(.caption)
+                    }
                     if model.isBusy {
                         HStack { ProgressView().controlSize(.small); Text(model.work.label).font(.caption); if model.work.cancellable { Button("Cancel") { model.cancel() } } }
                     } else if let message = model.statusMessage { Text(message).font(.caption).foregroundStyle(.secondary) }

@@ -49,7 +49,7 @@ Only disposable fixtures may be mutated by automated checks. Do not run cleanup 
 1. Discover typed candidates from recognized roots; preserve unknown data.
 2. Read the complete target, with physical traversal and no cross-volume descent. Reject partial, foreign-owned or cloud-only targets.
 3. Record the root stamp and a deterministic SHA-256 of recursive metadata. This is a change detector, not a content checksum; duplicate proofs separately hash every byte.
-4. Recheck the entire selected plan before moving its first item. Reject overlap, stale/foreign plans, mismatched rules and excluded targets.
+4. Recheck the entire selected plan before moving its first item. Reject overlap and stale or foreign plans. In the native Cleanup view, record unavailable targets and continue with the remaining selection. The CLI, MCP, automation, duplicates and app uninstall retain strict preflight.
 5. Acquire a process-wide filesystem lock shared by app and CLI. Persist a private write-ahead manifest before moving anything.
 6. Recheck current policy and contents, rename exclusively into a same-volume recovery slot, then persist the outcome. Compare again after moving; preserve or restore changed contents.
 7. Restore exclusively, with no overwrite. Delete only a specifically selected recovery batch, with an intent persisted before erasure.
